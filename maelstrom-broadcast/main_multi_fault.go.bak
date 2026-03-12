@@ -1,0 +1,107 @@
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	maelstrom "github.com/jepsen-io/maelstrom/demo/go"
+)
+
+func main() {
+	n := maelstrom.NewNode()
+	pending := map[any]map[string]bool{}
+	messages := map[any]bool{}
+	var mu sync.Mutex
+
+	n.Handle("broadcast", func(msg maelstrom.Message) error {
+		var body map[string]any
+		if err := json.Unmarshal(msg.Body, &body); err != nil {
+			return err
+		}
+
+		// checking to see if the message has been received already. if not, appending
+		message := body["message"]
+		mu.Lock()
+		if messages[message] {
+			mu.Unlock()
+			return nil
+		} else {
+			messages[message] = true
+		}	  
+
+		// updating all the neighbors to forward to
+		pending[message] = map[string]bool{}
+		for _,neighbour := range n.NodeIDs() {
+			pending[message][neighbour] = true
+		}
+		mu.Unlock()
+                                                                                                                                                                                                     
+		for neighbor := range pending[message] {
+			nb := neighbor
+			n.RPC(nb, map[string]any{
+					"type":    "broadcast",
+					"message": message,
+			}, func(msg maelstrom.Message) error {
+				mu.Lock()
+				delete(pending[message],nb)
+				mu.Unlock()
+				return nil
+			})
+		}
+		return n.Reply(msg, map[string]any{"type":"broadcast_ok"})
+	})
+
+	n.Handle("broadcast_ok", func(msg maelstrom.Message) error {
+		return nil
+	})
+
+
+	n.Handle("read", func(msg maelstrom.Message) error {
+		var body map[string]any
+		if err := json.Unmarshal(msg.Body, &body); err != nil {
+			return err
+		}
+
+		mu.Lock()
+		result := []any{}
+		for m := range messages {
+			result = append(result, m)
+		}
+
+		body["type"] = "read_ok"
+		body["messages"] = result
+		mu.Unlock()
+
+		return n.Reply(msg,body)
+
+	})
+
+	n.Handle("topology", func(msg maelstrom.Message) error {
+		return n.Reply(msg, map[string]any{"type": "topology_ok"})
+	})
+
+	go func() {
+		for {
+			time.Sleep(time.Millisecond * 500)
+			mu.Lock()
+			for message, neighbors := range pending {
+				for neighbor := range neighbors {
+					n.Send(neighbor, map[string]any {
+						"type":"broadcast",
+						"message":message,
+					})
+				} 
+			}
+			mu.Unlock()
+		}
+	}()
+
+	// Execute the node's message loop. This will run until STDIN is closed.
+	if err := n.Run(); err != nil {
+		log.Printf("ERROR: %s", err)
+		os.Exit(1)
+	}
+}
